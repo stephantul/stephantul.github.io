@@ -1,0 +1,141 @@
+---
+layout: post
+title:  "Skeletoken 0.7.0"
+date:   2026-12-30-00:00:00 +0000
+categories: tokenization
+---
+
+Skeletoken 0.7.0 is out! It introduces two main things. First, tokenizers now correctly survive the trip to `transformers` in both transformers 4.x and 5.x. Second, you can turn any tokenizer into an approximation of a [FLOTA tokenizer](https://aclanthology.org/2022.acl-short.43.pdf) with a single call.
+
+## Transformers compatibility
+
+Skeletoken, as a library, models [`tokenizers`](https://github.com/huggingface/tokenizers)' `tokenizer.json` format. However, a `transformers` tokenizer is more than a `tokenizer.json`. For example, it may contain a chat template, some named special tokens, BOS and EOS tokens defined outside of the json format, or a class with its own behavior. Skeletoken now keeps track of all of these, even if you edit the tokenizer in between.
+
+As an example, consider `Qwen/Qwen3-0.6B`:
+
+```python
+from skeletoken import TokenizerModel
+
+model = TokenizerModel.from_pretrained("Qwen/Qwen3-0.6B")
+tokenizer = model.to_transformers()
+
+print(tokenizer.eos_token)
+# <|im_end|>
+print(tokenizer.chat_template is not None)
+# True
+print(len(tokenizer.extra_special_tokens))
+# 13
+```
+
+In skeletoken 0.6.1, the same code gave you `<|endoftext|>` as the EOS token, no chat template, and no extra special tokens.
+
+### Edits survive saving and loading
+
+Skeletoken supports both transfrormers 4.x and 5.x. In 5.x, tokenization [got a complete overhaul](https://huggingface.co/blog/tokenizers). Classes such as `BertTokenizer` and `GPT2Tokenizer` now rebuild their normalizer, pre-tokenizer and decoder when they are loaded. In 4.x, the opposite happens: a tokenizer.json that contains something different is accepted. The whole point of Skeletoken, as a library, is to be able to change the tokenizer used by a model, so transformers 5.x effectively silently killed a part of the library.
+
+To counteract this behavior, Skeletoken writes the generic `PreTrainedTokenizerFast` to the config instead of the original class. This loads `tokenizer.json` as is. There is also a new `save_pretrained`, so you no longer need to convert first:
+
+```python
+from transformers import AutoTokenizer
+
+from skeletoken import TokenizerModel
+from skeletoken.pre_tokenizers import DigitsPreTokenizer
+
+model = TokenizerModel.from_pretrained("gpt2")
+model = model.add_pre_tokenizer(DigitsPreTokenizer(individual_digits=True))
+model.save_pretrained("my_tokenizer")
+
+tokenizer = AutoTokenizer.from_pretrained("my_tokenizer")
+print(tokenizer.tokenize("hello 123"))
+# ['hello', 'Ġ', '1', '2', '3']
+# In 0.6.1, with transformers 5: ['hello', 'Ġ123']
+```
+
+The saved files load in 4.x and 5.x, regardless of which one you used to save them, and give the same behavior in both.
+
+### Verification
+
+One of the issues in the previous version of Skeletoken was that the tokenizer.json got overridden silently. To counteract this, `save_pretrained` now reloads the tokenizer after saving, and logs a warning if anything changed. You can also run the check yourself:
+
+```python
+print(model.verify_pretrained("my_tokenizer"))
+# []
+```
+
+An empty list means that the tokenizer loads correctly. If this isn't empty, you can load the tokenizer with `PreTrainedTokenizerFast.from_pretrained`, which guarantees that your tokenizer is unchanged. Specifically, this happens for a few model types, such as `qwen2` and `siglip2`. In these cases, `AutoTokenizer` can pick a class based on the model's `config.json` and ignore the one in the tokenizer config. See [the documentation](https://github.com/stephantul/skeletoken/blob/main/docs/1_saving_and_loading.md) for details.
+
+## FLOTA
+
+FLOTA (Few Longest Token Approximation) was introduced by [Hofmann et al. (2022)](https://aclanthology.org/2022.acl-short.43.pdf). In the original implementation of FLOTA, words are tokenized by first taking the longest substring, and then recursively splitting the remainder until you have `k` tokens. This tends to preserve the morphological structure of words. You can now convert a tokenizer using `to_flota`:
+
+```python
+from skeletoken import TokenizerModel
+
+model = TokenizerModel.from_pretrained("bert-base-uncased")
+flota = model.to_flota()
+
+for word in ["undesirable", "superbizarre"]:
+    print(model.tokenizer.encode(word, add_special_tokens=False).tokens)
+    print(flota.tokenizer.encode(word, add_special_tokens=False).tokens)
+# ['und', '##es', '##ira', '##ble']
+# ['un', 'desirable']
+# ['superb', '##iza', '##rre']
+# ['super', 'bizarre']
+```
+
+As mentioned above, the original algorithm in the paper repeatedly takes the longest matching substring. Because we have to work in the framework of Hugging Face tokenizers, Skeletoken creates a Unigram model instead. Recall that Unigram segmentation works by assigning all possible segmentations a cost, and then using the lowest cost segmentation. Because longer tokens cost less than shorter tokens, assigning every token the same cost naturally leads to a longest matching substring segmentation.
+
+For example, given two tokens: `aa` and `a`, with equal cost of 1, segmenting `aaaa`, gives the following costs:
+
+`aaaa` -> `['a', 'a', 'a', 'a']` -> cost 4
+`aaaa` -> `['aa', 'aa']` -> cost 2
+
+This algorithm does not have a good way to break ties; two segmentations with an equal number of tokens will get the same cost. This is particularly apparent in longer words, e.g., 
+
+`unlikely` -> `['unl', 'ike', 'ly']`
+`unlikely` -> `['un', 'like', 'ly']`
+
+In practice, we would vastly prefer the latter over the former, but, according to our scoring formula, both get the same score. To circumvent this issue, we assign longer tokens a slightly lower cost. This makes tiebreaking well-defined. In addition, this raises scores on morphological benchmarks, which is something I will discuss in another post.
+
+### When to use FLOTA
+
+FLOTA works best for compounds (`fox|hole`) and words with prefixes (`un|desirable`). It is usually worse than the original tokenizer at splitting off suffixes: BERT's `punish|ing` becomes `pun|ishing`.
+
+By default, `to_flota` drops the distinction between tokens at the start of a word and tokens inside a word. This has two consequences:
+
+- The vocabulary shrinks: `bert-base-uncased` goes from 30522 to 27813 tokens. If you use the tokenizer with an existing model, [reshape the embeddings](https://github.com/stephantul/skeletoken/blob/main/docs/3_editing_models.md).
+- Decoding does not restore the original spacing: `undesirable` is decoded as `un desirable`.
+
+Pass `with_prefix=True` to keep the distinction and the full vocabulary. In that case, `undesirable` is no longer split into `un|desirable`, because `desirable` only exists as the start of a word.
+
+For byte-level tokenizers, such as `gpt2`, `with_prefix` has no effect: the distinction and the full vocabulary are always kept.
+
+## Other
+
+### Breaking changes
+
+- Python 3.10 is no longer supported.
+- `tokenizers` is now pinned to `<1`, and `pydantic` to `>=2`.
+- `add_addedtoken` and `add_addedtokens` now default to `False` for `single_word`, `lstrip` and `rstrip`. Pass `True` to get the previous behavior.
+- `to_transformers` no longer sets a BOS and EOS token if the original tokenizer had none. For example, BERT no longer gets `[CLS]` and `[SEP]` as BOS and EOS.
+- `initial_subword_prefix` is now `None` for byte-level tokenizers that don't add a prefix space.
+- `to_greedy` was removed from the individual models. Use `TokenizerModel.make_model_greedy`, or `convert_to_greedy` from `skeletoken.models`.
+- `Padding` and `WordPiece` no longer have default values for their fields.
+- The `dev` and `integration` extras are now dependency groups.
+
+### Improvements
+
+- `empty_tokenizer` accepts a model type, so you can start from an empty WordPiece, Unigram or WordLevel model as well as BPE.
+- `convert_to_unigram` in `skeletoken.models` turns any model into a Unigram model, using scores you supply.
+- `replace_token_in_vocabulary` and `replace_tokens_in_vocabulary` accept `is_initial`, for replacing tokens that occur inside a word.
+- Training a tokenizer keeps the `transformers` class and configuration of the model you started from.
+- `from_pretrained` reads a directory that only contains a `tokenizer.json` directly, without going through `transformers`.
+
+### Fixes
+
+- The unknown token of a Unigram model stays correct when you consolidate the vocabulary.
+- `bos` and `eos` are now found when the post-processor is a sequence.
+- All tokens used by a post-processor are now added to the vocabulary if they are missing, and are kept when pruning added tokens.
+- Training keeps the `special` and `normalized` settings of added tokens.
+
+**Full changelog**: https://github.com/stephantul/skeletoken/compare/v0.6.1...v0.7.0
