@@ -138,4 +138,4 @@ For byte-level tokenizers, such as `gpt2`, `with_prefix` has no effect: the dist
 - All tokens used by a post-processor are now added to the vocabulary if they are missing, and are kept when pruning added tokens.
 - Training keeps the `special` and `normalized` settings of added tokens.
 
-**Full changelog**: https://github.com/stephantul/skeletoken/compare/v0.6.1...v0.7.0
+Get the **Full changelog** [here](https://github.com/stephantul/skeletoken/compare/v0.6.1...v0.7.0)
