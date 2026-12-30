@@ -87,13 +87,13 @@ As mentioned above, the original algorithm in the paper repeatedly takes the lon
 
 For example, given two tokens: `aa` and `a`, with equal cost of 1, segmenting `aaaa`, gives the following costs:
 
-`aaaa` -> `['a', 'a', 'a', 'a']` -> cost 4
-`aaaa` -> `['aa', 'aa']` -> cost 2
+* `aaaa` -> `['a', 'a', 'a', 'a']` -> cost 4
+* `aaaa` -> `['aa', 'aa']` -> cost 2
 
 This algorithm does not have a good way to break ties; two segmentations with an equal number of tokens will get the same cost. This is particularly apparent in longer words, e.g., 
 
-`unlikely` -> `['unl', 'ike', 'ly']`
-`unlikely` -> `['un', 'like', 'ly']`
+* `unlikely` -> `['unl', 'ike', 'ly']`
+* `unlikely` -> `['un', 'like', 'ly']`
 
 In practice, we would vastly prefer the latter over the former, but, according to our scoring formula, both get the same score. To circumvent this issue, we assign longer tokens a slightly lower cost. This makes tiebreaking well-defined. In addition, this raises scores on morphological benchmarks, which is something I will discuss in another post.
 
